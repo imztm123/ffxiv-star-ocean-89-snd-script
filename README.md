@@ -103,7 +103,7 @@
 - **📦 自动摸箱（真实开箱检测）**：Boss 击杀后不再靠 `/target 宝箱` + `/interact` 盲点，而是遍历 `Svc.Objects` 找 `宝箱 / Treasure` 类实体，先按距离和高度差（≤15 米）筛，再用 `IsTargetable` 判定是否还能开，然后精确 `/stp` 到箱边、直接给 `Svc.Targets.Target` 赋值并调 `Interact()`；箱子开完（不可再交互）就跳过，同一坐标最多试 2 次。
 - **🔧 实时耐久 + 双模式维修**：排本前读取穿戴装备最低耐久，低于阈值（默认 `30%`）才修，支持能工巧匠自修与 NPC 修理切换。
 - **👥 亲信 NPC 到位检测**：15 米内检测到 ≥3 个亲信 NPC 才继续，等不到会超时打日志后前进。
-- **🎯 索敌改用对象表扫描（不再依赖 `/targetenemy`）**：`FindNearestEnemy` 遍历 `Svc.Objects`，要求 `SubKind == 5` 且 `o:IsHostile() == true`（**敌我 NPC 直接区分开，亲信 `SubKind == 9` 不会被选中**）、存活且 `IsTargetable`，按距离挑最近的（Boss 40 米 / 小怪 25 米，高度差 ≤15 米）。
+- **🎯 索敌改用对象表扫描（不再依赖 `/targetenemy`）**：`FindNearestEnemy` 走统一判定 `IsValidEnemyObj`——`SubKind == 5` + `o:IsHostile() == true`（亲信 `SubKind == 9`、友方 NPC 全排除）+ 存活 + `IsTargetable`；**打 Boss 时优先按 `MaxHp` 最高锁定**（读不到 MaxHp 自动回退按距离），扫描半径收到 30 米，避免闪击时锁到门口还没刷出来/远处的小怪。
 - **🪜 三级开怪兜底**：扫描到目标先锁定（`Svc.Targets.Target = enemy` + `Interact()`）→ 0.8s 后仍未进战就 **`ApproachEnemy` 贴到目标 3.5 米**再交互 → 5s 还没进战再补一记 `/gaction 自动攻击`。三档都失败才判定异常。
 - **🚧 没触发战斗就原地停机**：Boss 等待窗口内一直没进战，会区分「40 米内根本没扫到目标」和「扫到了但打不进战斗」两种告警，然后 `stopAll` **原地停机、不退本**，方便你直接看现场（漏怪 / 卡触发 / ACR 没开），而不是退回主城再重排。
 
@@ -136,7 +136,7 @@ local USE_XTP_TPLOAD = false        -- 若担心退本位置偏移，可先在NP
 - **📦 分段落箱 + 道中宝箱**：`chest` 步骤在指定位置主动搜箱；新增开关 `LOOT_MID_CHESTS`，清完小怪按 `MID_CHEST_RANGE`（默认 45 米）顺手把周围箱子收掉，避免为了漏掉的箱子再折返。
 - **🔍 开箱有检测，不是盲点**：会遍历对象表找 `宝箱 / Treasure` 实体，按距离 + 高度差 ≤15 米筛，再用 `IsTargetable` 判断这个箱子还能不能开（开过的直接进 skip 名单），开完校验一次，同一坐标最多试 2 次。
 - **🛑 上怪就停手**：道中开箱时一旦进入战斗状态立刻停止搜索并继续路线，不会为了摸箱被怪追着跑。
-- **🎯 索敌用对象表扫描**：`FindNearestEnemy` 要求 `SubKind == 5` + `obj:IsHostile() == true`（亲信 `SubKind == 9` 与友方 NPC 全部排除）+ 存活 + 可选中（Boss 40 米 / 小怪 20 米），选不到就不开打。
+- **🎯 索敌用对象表扫描**：`IsValidEnemyObj` 统一判定（`SubKind == 5` + `obj:IsHostile()` + 存活 + 可选中），Boss 优先锁 `MaxHp` 最高者、扫描 30 米，避免锁到未刷新的小怪。
 - **🚧 Boss 没进战就原地停机**：`HandleBoss` 返回三态 `ok / stop / abort` —— Boss 迟迟没进战返回 `stop`，脚本 `stopAll` **原地停下不退本**（现场排查漏怪或站位问题）；死亡 / 出本返回 `abort`；正常击杀返回 `ok` 并摸箱。
 - **🔁 传送带校验重试**：`SafeTeleport` 现在最多连发 3 次 `/stp`，每次用 `IsNearPos`（水平 3 米、垂直 12 米）校验是否到位，3 次都没到位会打一行「目标距离 xx 米」告警后继续，不会因为一次被吞就歪着往下跑。
 - **🔧 与 89 本完全一致的维修 / 排本逻辑**：换个文件就能用，配置项写法不变。
@@ -305,10 +305,10 @@ end
 
 | 文件 | 说明 |
 | --- | --- |
-| `Malikahs_Well_77.lua` | 77 级「马利卡大井」老三速刷脚本（635 行） |
-| `Star_ocean_89.lua` | 89 级「星海潜航」闪击练级脚本（821 行） |
-| `The_Clyteum_100.lua` | 100 级「军工要地」自动刷本脚本（940 行） |
-| `Dungeon_Template.lua` | 通用副本模板，改 Config + Route 即可套新副本（744 行） |
+| `Malikahs_Well_77.lua` | 77 级「马利卡大井」老三速刷脚本（682 行） |
+| `Star_ocean_89.lua` | 89 级「星海潜航」闪击练级脚本（892 行） |
+| `The_Clyteum_100.lua` | 100 级「军工要地」自动刷本脚本（1015 行） |
+| `Dungeon_Template.lua` | 通用副本模板，改 Config + Route 即可套新副本（794 行） |
 | `README.md` | 本说明文档 |
 
 所有脚本均为 **UTF-8 无 BOM / CRLF**，可直接被 SND 的 GitHub 导入读取。
@@ -317,6 +317,11 @@ end
 
 ## 🔄 更新日志
 
+### 2026-12-12（深夜·三次）· 索敌优化 + 稳目标机制（四份脚本同步）
+- **不再索到门口没刷的怪**：Boss 扫描半径 \40 米 → 30 米\，并新增 \preferMaxHp\ —— 打 Boss 时在候选里**优先锁 \MaxHp\ 最高的那个**（读不到 \MaxHp\ 才回退按距离最近），闪击本里门口那几只残血小怪、远处待刷的怪不会再被优先选中。
+- **统一敌对判定收口到 \IsValidEnemyObj\**：\IsTargetable\ + \SubKind == 5\ + \BattleNpc\ + \o:IsHostile()\ + 存活，四项全过才算候选；战斗中重锁时额外要求 \StatusFlags\ 里有 \InCombat\，不会锁到紫线外跳过的小怪。
+- **新增稳目标机制 \maintainCombatTarget\**：战斗中每 0.5s 检查一次「当前目标是否仍是有效敌对且已进战」，**连续 1 秒没有有效目标就静默补锁**最近的已进战敌人，并打一行 \战斗中掉目标，自动重锁: XXX\。掉目标（被 ACR 抢走、目标死亡、被 Bossmod 清目标）不会让输出停摆，也不会误锁到外面。
+- **锁定也更严**：\hasValidEnemyTarget\ 用于判断「当前目标还算不算数」，\waitCombat\ 的进战循环与小怪二段脱战循环都接入了稳目标逻辑。
 ### 2026-12-12（深夜·二次）· 敌我 NPC 区分（四份脚本同步）
 - **索敌前先判敌我**：`FindNearestEnemy` 现在在对象筛选阶段就硬性要求 `o.SubKind == 5`（BattleNpc 里真正能打的子类型），并额外用方法调用 `o:IsHostile() == true` 二次确认敌对。亲信队友（`SubKind == 9`）、友方 NPC、中立物件一律进不了候选，不会出现「传送到亲信身上然后一直不开怪」。
 - **名称读取修正**：新增 `objName` / `GetObjName`，正确取 `o.Name.TextValue`（`SeString` 的文本）后再 `tostring`，之前直接 `tostring(o.Name)` 在部分对象上会拿到类型名而不是真实名字——影响箱子名判断和日志里的目标名。

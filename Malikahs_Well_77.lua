@@ -52,6 +52,13 @@ local function objName(o)
     end, "未知目标")
 end
 
+local function objMaxHp(o)
+    return safe(function()
+        if type(o.MaxHp) == "number" then return o.MaxHp end
+        return 0
+    end, 0)
+end
+
 local function targetName()
     return safe(function()
         local t = Svc.Targets.Target
@@ -390,39 +397,62 @@ local function lootChests(maxDist, waitBefore)
     end
 end
 
--- 360度扫描附近活着的敌对目标：必须 SubKind == 5 且 o:IsHostile() == true，彻底排除亲信与剧情友军
-local function findNearestEnemy(maxDist)
+-- 统一敌对判定：必须 SubKind == 5 且 o:IsHostile() == true；战斗中重锁时额外要求已进战(InCombat)
+local function isValidEnemyObj(o, requireInCombat)
+    if not o then return false end
+    local ok, basic = pcall(function()
+        if o.IsTargetable ~= true or o.SubKind ~= 5 then return false end
+        local kind = tostring(o.ObjectKind)
+        if not (string.find(kind, "BattleNpc") or kind == "2") then return false end
+        if o:IsHostile() ~= true then return false end
+        if requireInCombat then
+            local flags = tostring(o.StatusFlags)
+            if not string.find(flags, "InCombat") then return false end
+        end
+        return true
+    end)
+    if not ok or basic ~= true then return false end
+    local alive = true
+    pcall(function()
+        if o.IsDead == true or (type(o.CurrentHp) == "number" and o.CurrentHp <= 0) then
+            alive = false
+        end
+    end)
+    return alive
+end
+
+local function hasValidEnemyTarget(requireInCombat)
+    local ok, t = pcall(function() return Svc.Targets.Target end)
+    if not ok or not t then return false end
+    return isValidEnemyObj(t, requireInCombat)
+end
+
+-- 360度扫描附近活着的敌对目标；开Boss时优先按 MaxHp 最高锁定，读不到 MaxHp 自动回退为按距离最近
+local function findNearestEnemy(maxDist, requireInCombat, preferMaxHp)
     local p = getPlayerPos()
     if not p then return nil, 0 end
-    local best, bestD2 = nil, maxDist * maxDist
+    local maxDistSq = maxDist * maxDist
+    local best, bestD2, bestHp = nil, maxDistSq, -1
 
     pcall(function()
         local len = Svc.Objects.Length
         if type(len) ~= "number" then return end
         for i = 0, len - 1 do
             local o = Svc.Objects[i]
-            if o and o.Position and o.IsTargetable == true and o.SubKind == 5 then
-                local kind = tostring(o.ObjectKind)
-                if string.find(kind, "BattleNpc") or kind == "2" then
-                    local isEnemy = false
-                    pcall(function()
-                        if o:IsHostile() == true then isEnemy = true end
-                    end)
-                    local alive = true
-                    pcall(function()
-                        if o.IsDead == true or (type(o.CurrentHp) == "number" and o.CurrentHp <= 0) then
-                            alive = false
-                        end
-                    end)
-                    if isEnemy and alive then
-                        local pos = o.Position
-                        local dy = pos.Y - p.Y
-                        if math.abs(dy) <= 15.0 then
-                            local dx, dz = pos.X - p.X, pos.Z - p.Z
-                            local d2 = dx * dx + dy * dy + dz * dz
-                            if d2 <= bestD2 then
-                                best, bestD2 = o, d2
+            if o and o.Position and isValidEnemyObj(o, requireInCombat) then
+                local pos = o.Position
+                local dy = pos.Y - p.Y
+                if math.abs(dy) <= 15.0 then
+                    local dx, dz = pos.X - p.X, pos.Z - p.Z
+                    local d2 = dx * dx + dy * dy + dz * dz
+                    if d2 <= maxDistSq then
+                        if preferMaxHp then
+                            local hp = objMaxHp(o)
+                            if best == nil or hp > bestHp or (hp == bestHp and d2 < bestD2) then
+                                best, bestD2, bestHp = o, d2, hp
                             end
+                        elseif best == nil or d2 < bestD2 then
+                            best, bestD2 = o, d2
                         end
                     end
                 end
@@ -454,6 +484,21 @@ local function approachEnemy(enemy)
     pcall(function() Entity.Target:Interact() end)
 end
 
+-- 战斗中掉目标兜底：连续 1 秒无有效“已进战”敌对目标时静默补锁，防止跨紫线锁到外面跳过的小怪
+local function maintainCombatTarget(noTargetSec, scanRange, tag)
+    if hasValidEnemyTarget(true) then return 0 end
+    noTargetSec = noTargetSec + 0.5
+    if noTargetSec >= 1.0 then
+        local enemy = findNearestEnemy(scanRange, true, false)
+        if enemy then
+            log(string.format("%s 战斗中掉目标，自动重锁: %s", tag, objName(enemy)))
+            pcall(function() Svc.Targets.Target = enemy end)
+            return 0
+        end
+    end
+    return noTargetSec
+end
+
 local function fightBoss(engageTimeout, note)
     if note ~= "" then log("[Boss] 准备开打: " .. note) end
 
@@ -464,7 +509,7 @@ local function fightBoss(engageTimeout, note)
     while not inCombat() and t < engageTimeout do
         if isDead() or getZone() ~= Config.ZoneId then return "abort" end
         if t >= 0.8 then
-            local enemy, dist = findNearestEnemy(40.0)
+            local enemy, dist = findNearestEnemy(30.0, false, true)
             if enemy then
                 lastSeenName = objName(enemy)
                 if not triedLock then
@@ -491,19 +536,21 @@ local function fightBoss(engageTimeout, note)
 
     if not inCombat() then
         if not lastSeenName then
-            log("[Boss] 警告：周围 40 米内未扫到可攻击 Boss（请检查位置或触发状态），已原地停机不退本")
+            log("[Boss] 警告：周围 30 米内未扫到可攻击 Boss（请检查位置或触发状态），已原地停机不退本")
         else
             log("[Boss] 警告：已看到 " .. lastSeenName .. " 但仍未进战，已原地停机不退本，请检查 ACR 或目标状态")
         end
         return "stop"
     end
 
+    local noTargetSec = 0
     while inCombat() do
         if isDead() then
             log("[Boss] 阵亡，结束本轮")
             return "abort"
         end
         if getZone() ~= Config.ZoneId then return "abort" end
+        noTargetSec = maintainCombatTarget(noTargetSec, 40.0, "[Boss]")
         yield("/wait 0.5")
     end
 

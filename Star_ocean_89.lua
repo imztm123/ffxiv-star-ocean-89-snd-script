@@ -116,6 +116,19 @@ local function GetObjName(obj)
     return "未知目标"
 end
 
+local function GetObjMaxHp(obj)
+    local ok, hp = pcall(function()
+        if type(obj.MaxHp) == "number" then
+            return obj.MaxHp
+        end
+        return 0
+    end)
+    if ok and type(hp) == "number" then
+        return hp
+    end
+    return 0
+end
+
 local function GetPlayerPos()
     local ok, pos = pcall(function()
         if Entity ~= nil and Entity.Player ~= nil and Entity.Player.Position ~= nil then
@@ -556,13 +569,60 @@ local function LootNearbyChests()
     end
 end
 
--- 360度扫描附近活着的敌对目标：必须 SubKind == 5 且 obj:IsHostile() == true，彻底排除亲信与剧情友军
-local function FindNearestEnemy(maxDist)
+-- 统一敌对判定：必须 SubKind == 5 且 obj:IsHostile() == true；战斗中重锁时额外要求已进战(InCombat)
+local function IsValidEnemyObj(obj, requireInCombat)
+    if obj == nil then
+        return false
+    end
+    local ok, basic = pcall(function()
+        if obj.IsTargetable ~= true or obj.SubKind ~= 5 then
+            return false
+        end
+        local kindStr = tostring(obj.ObjectKind)
+        if not (string.find(kindStr, "BattleNpc") or kindStr == "2") then
+            return false
+        end
+        if obj:IsHostile() ~= true then
+            return false
+        end
+        if requireInCombat then
+            local flags = tostring(obj.StatusFlags)
+            if not string.find(flags, "InCombat") then
+                return false
+            end
+        end
+        return true
+    end)
+    if not ok or basic ~= true then
+        return false
+    end
+    local alive = true
+    pcall(function()
+        if obj.IsDead == true or (type(obj.CurrentHp) == "number" and obj.CurrentHp <= 0) then
+            alive = false
+        end
+    end)
+    return alive
+end
+
+local function HasValidEnemyTarget(requireInCombat)
+    local ok, t = pcall(function()
+        return Svc.Targets.Target
+    end)
+    if not ok or t == nil then
+        return false
+    end
+    return IsValidEnemyObj(t, requireInCombat)
+end
+
+-- 360度扫描附近活着的敌对目标；开Boss时优先按 MaxHp 最高锁定，读不到 MaxHp 自动回退为按距离最近
+local function FindNearestEnemy(maxDist, requireInCombat, preferMaxHp)
     local pPos = GetPlayerPos()
     if pPos == nil then
         return nil, 0
     end
-    local best, bestD2 = nil, maxDist * maxDist
+    local maxDistSq = maxDist * maxDist
+    local best, bestD2, bestHp = nil, maxDistSq, -1
 
     pcall(function()
         local len = Svc.Objects.Length
@@ -571,32 +631,24 @@ local function FindNearestEnemy(maxDist)
         end
         for i = 0, len - 1 do
             local obj = Svc.Objects[i]
-            if obj ~= nil and obj.Position ~= nil and obj.IsTargetable == true and obj.SubKind == 5 then
-                local kindStr = tostring(obj.ObjectKind)
-                if string.find(kindStr, "BattleNpc") or kindStr == "2" then
-                    local isEnemy = false
-                    pcall(function()
-                        if obj:IsHostile() == true then
-                            isEnemy = true
-                        end
-                    end)
-                    local alive = true
-                    pcall(function()
-                        if obj.IsDead == true or (type(obj.CurrentHp) == "number" and obj.CurrentHp <= 0) then
-                            alive = false
-                        end
-                    end)
-                    if isEnemy and alive then
-                        local pos = obj.Position
-                        local dy = pos.Y - pPos.Y
-                        if math.abs(dy) <= 15.0 then
-                            local dx = pos.X - pPos.X
-                            local dz = pos.Z - pPos.Z
-                            local d2 = dx * dx + dy * dy + dz * dz
-                            if d2 <= bestD2 then
-                                bestD2 = d2
+            if obj ~= nil and obj.Position ~= nil and IsValidEnemyObj(obj, requireInCombat) then
+                local pos = obj.Position
+                local dy = pos.Y - pPos.Y
+                if math.abs(dy) <= 15.0 then
+                    local dx = pos.X - pPos.X
+                    local dz = pos.Z - pPos.Z
+                    local d2 = dx * dx + dy * dy + dz * dz
+                    if d2 <= maxDistSq then
+                        if preferMaxHp then
+                            local hp = GetObjMaxHp(obj)
+                            if best == nil or hp > bestHp or (hp == bestHp and d2 < bestD2) then
                                 best = obj
+                                bestD2 = d2
+                                bestHp = hp
                             end
+                        elseif best == nil or d2 < bestD2 then
+                            best = obj
+                            bestD2 = d2
                         end
                     end
                 end
@@ -632,6 +684,23 @@ local function ApproachEnemy(enemy)
     pcall(function() Entity.Target:Interact() end)
 end
 
+-- 战斗中掉目标兜底：连续 1 秒无有效“已进战”敌对目标时静默补锁，防止跨紫线锁到外面跳过的小怪
+local function MaintainCombatTarget(noTargetSec, scanRange, tag)
+    if HasValidEnemyTarget(true) then
+        return 0
+    end
+    noTargetSec = noTargetSec + 0.5
+    if noTargetSec >= 1.0 then
+        local enemy = FindNearestEnemy(scanRange, true, false)
+        if enemy ~= nil then
+            yield(string.format("/echo %s 战斗中掉目标，自动重锁: %s", tag, GetObjName(enemy)))
+            pcall(function() Svc.Targets.Target = enemy end)
+            return 0
+        end
+    end
+    return noTargetSec
+end
+
 local function HandleBoss(waitSec, label)
     yield("/echo [阶段] 已抵达 " .. label .. " 身前，准备开打")
     local waited = 0
@@ -645,7 +714,7 @@ local function HandleBoss(waitSec, label)
             return "abort"
         end
         if waited >= 0.8 then
-            local enemy, dist = FindNearestEnemy(40.0)
+            local enemy, dist = FindNearestEnemy(30.0, false, true)
             if enemy ~= nil then
                 lastSeenName = GetObjName(enemy)
                 if not triedLock then
@@ -672,13 +741,14 @@ local function HandleBoss(waitSec, label)
 
     if not InCombat() then
         if lastSeenName == nil then
-            yield("/echo [阶段] 警告：" .. label .. " 周围 40 米内未扫到可攻击 Boss（请检查是否卡触发），已原地停机不退本")
+            yield("/echo [阶段] 警告：" .. label .. " 周围 30 米内未扫到可攻击 Boss（请检查是否卡触发），已原地停机不退本")
         else
             yield("/echo [阶段] 警告：已看到 " .. lastSeenName .. " 但仍未进战，已原地停机不退本，请检查 ACR 或目标状态")
         end
         return "stop"
     end
 
+    local noTargetSec = 0
     while InCombat() do
         if IsDead() then
             yield("/echo [阶段] 角色阵亡，中止本轮")
@@ -687,6 +757,7 @@ local function HandleBoss(waitSec, label)
         if GetZoneId() ~= ZONE_ID then
             return "abort"
         end
+        noTargetSec = MaintainCombatTarget(noTargetSec, 40.0, "[阶段]")
         yield("/wait 0.5")
     end
 
