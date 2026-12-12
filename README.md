@@ -319,8 +319,8 @@ end
 
 ### 2026-12-12（深夜·三次）· 索敌优化 + 稳目标机制（四份脚本同步）
 - **不再索到门口没刷的怪**：Boss 扫描半径 \40 米 → 30 米\，并新增 \preferMaxHp\ —— 打 Boss 时在候选里**优先锁 \MaxHp\ 最高的那个**（读不到 \MaxHp\ 才回退按距离最近），闪击本里门口那几只残血小怪、远处待刷的怪不会再被优先选中。
-- **统一敌对判定收口到 \IsValidEnemyObj\**：\IsTargetable\ + \SubKind == 5\ + \BattleNpc\ + \o:IsHostile()\ + 存活，四项全过才算候选；战斗中重锁时额外要求 \StatusFlags\ 里有 \InCombat\，不会锁到紫线外跳过的小怪。
-- **新增稳目标机制 \maintainCombatTarget\**：战斗中每 0.5s 检查一次「当前目标是否仍是有效敌对且已进战」，**连续 1 秒没有有效目标就静默补锁**最近的已进战敌人，并打一行 \战斗中掉目标，自动重锁: XXX\。掉目标（被 ACR 抢走、目标死亡、被 Bossmod 清目标）不会让输出停摆，也不会误锁到外面。
+- **统一敌对判定收口到** \IsValidEnemyObj\：\IsTargetable\ + \SubKind == 5\ + \BattleNpc\ + \o:IsHostile()\ + 存活，四项全过才算候选；战斗中重锁时额外要求 \StatusFlags\ 里有 \InCombat\，不会锁到紫线外跳过的小怪。
+- **新增稳目标机制** \maintainCombatTarget\：战斗中每 0.5s 检查一次「当前目标是否仍是有效敌对且已进战」，**连续 1 秒没有有效目标就静默补锁**最近的已进战敌人，并打一行 \战斗中掉目标，自动重锁: XXX\。掉目标（被 ACR 抢走、目标死亡、被 Bossmod 清目标）不会让输出停摆，也不会误锁到外面。
 - **锁定也更严**：\hasValidEnemyTarget\ 用于判断「当前目标还算不算数」，\waitCombat\ 的进战循环与小怪二段脱战循环都接入了稳目标逻辑。
 ### 2026-12-12（深夜·二次）· 敌我 NPC 区分（四份脚本同步）
 - **索敌前先判敌我**：`FindNearestEnemy` 现在在对象筛选阶段就硬性要求 `o.SubKind == 5`（BattleNpc 里真正能打的子类型），并额外用方法调用 `o:IsHostile() == true` 二次确认敌对。亲信队友（`SubKind == 9`）、友方 NPC、中立物件一律进不了候选，不会出现「传送到亲信身上然后一直不开怪」。
