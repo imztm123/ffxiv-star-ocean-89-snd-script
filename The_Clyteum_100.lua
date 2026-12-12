@@ -105,6 +105,22 @@ local function IsBusy()
     return CheckCond(35) or CheckCond(45) or CheckCond(51)
 end
 
+local function GetObjName(obj)
+    local ok, name = pcall(function()
+        if obj == nil or obj.Name == nil then
+            return nil
+        end
+        if obj.Name.TextValue ~= nil then
+            return tostring(obj.Name.TextValue)
+        end
+        return tostring(obj.Name)
+    end)
+    if ok and name ~= nil then
+        return name
+    end
+    return "未知目标"
+end
+
 local function GetPlayerPos()
     local ok, pos = pcall(function()
         if Entity ~= nil and Entity.Player ~= nil and Entity.Player.Position ~= nil then
@@ -251,6 +267,9 @@ local function GetTargetName()
     local ok, name = pcall(function()
         local t = Svc.Targets.Target
         if t ~= nil and t.Name ~= nil then
+            if t.Name.TextValue ~= nil then
+                return tostring(t.Name.TextValue)
+            end
             return tostring(t.Name)
         end
         return nil
@@ -489,7 +508,7 @@ local function FindNearbyChest(maxDist, maxHeightDiff, skipKeys)
         for i = 0, len - 1 do
             local obj = Svc.Objects[i]
             if obj ~= nil and obj.Name ~= nil and obj.Position ~= nil then
-                local name = tostring(obj.Name)
+                local name = GetObjName(obj)
                 local kind = tostring(obj.ObjectKind)
                 local isChest = string.find(name, "宝箱") or string.find(kind, "Treasure") or kind == "6"
                 if isChest and IsChestOpenable(obj) then
@@ -573,7 +592,7 @@ local function LootNearbyChests(maxDist, waitBefore, isMidChest)
     end
 end
 
--- 360度扫描附近活着的敌对目标，不吃镜头朝向，也不误锁友方NPC
+-- 360度扫描附近活着的敌对目标：必须 SubKind == 5 且 obj:IsHostile() == true，彻底排除亲信与剧情友军
 local function FindNearestEnemy(maxDist)
     local pPos = GetPlayerPos()
     if pPos == nil then
@@ -588,17 +607,15 @@ local function FindNearestEnemy(maxDist)
         end
         for i = 0, len - 1 do
             local obj = Svc.Objects[i]
-            if obj ~= nil and obj.Position ~= nil and obj.IsTargetable == true then
+            if obj ~= nil and obj.Position ~= nil and obj.IsTargetable == true and obj.SubKind == 5 then
                 local kindStr = tostring(obj.ObjectKind)
                 if string.find(kindStr, "BattleNpc") or kindStr == "2" then
-                    local isEnemy = (obj.SubKind == 5)
-                    if not isEnemy then
-                        pcall(function()
-                            if obj.IsHostile == true then
-                                isEnemy = true
-                            end
-                        end)
-                    end
+                    local isEnemy = false
+                    pcall(function()
+                        if obj:IsHostile() == true then
+                            isEnemy = true
+                        end
+                    end)
                     local alive = true
                     pcall(function()
                         if obj.IsDead == true or (type(obj.CurrentHp) == "number" and obj.CurrentHp <= 0) then
@@ -665,7 +682,7 @@ local function HandleBattle(waitSec, label)
             local enemy, dist = FindNearestEnemy(25.0)
             if enemy ~= nil then
                 if not triedLock then
-                    yield(string.format("/echo [战斗] 锁定小怪: %s (距 %.1f米)", tostring(enemy.Name), dist))
+                    yield(string.format("/echo [战斗] 锁定小怪: %s (距 %.1f米)", GetObjName(enemy), dist))
                     pcall(function() Svc.Targets.Target = enemy end)
                     yield("/wait 0.2")
                     pcall(function() Entity.Target:Interact() end)
@@ -729,7 +746,7 @@ local function HandleBoss(waitSec, label)
         if waited >= 0.8 then
             local enemy, dist = FindNearestEnemy(40.0)
             if enemy ~= nil then
-                lastSeenName = tostring(enemy.Name)
+                lastSeenName = GetObjName(enemy)
                 if not triedLock then
                     yield(string.format("/echo [阶段] 扫描到目标: %s (距 %.1f米)，锁定开怪", lastSeenName, dist))
                     pcall(function() Svc.Targets.Target = enemy end)

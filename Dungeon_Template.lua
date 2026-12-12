@@ -66,10 +66,20 @@ local function inCombat() return cond(26) end
 local function isDead()   return cond(2) end
 local function isBusy()   return cond(35) or cond(45) or cond(51) end
 
+local function objName(o)
+    return safe(function()
+        if not o or not o.Name then return nil end
+        if o.Name.TextValue ~= nil then return tostring(o.Name.TextValue) end
+        return tostring(o.Name)
+    end, "未知目标")
+end
+
 local function targetName()
     return safe(function()
         local t = Svc.Targets.Target
-        return (t and t.Name) and tostring(t.Name) or nil
+        if not t or not t.Name then return nil end
+        if t.Name.TextValue ~= nil then return tostring(t.Name.TextValue) end
+        return tostring(t.Name)
     end, nil)
 end
 
@@ -365,7 +375,7 @@ local function findChest(maxDist, skip)
         for i = 0, len - 1 do
             local o = Svc.Objects[i]
             if o and o.Name and o.Position then
-                local name, kind = tostring(o.Name), tostring(o.ObjectKind)
+                local name, kind = objName(o), tostring(o.ObjectKind)
                 if (string.find(name, "宝箱") or string.find(kind, "Treasure") or kind == "6") and isChestOpenable(o) then
                     local pos = o.Position
                     local dy = pos.Y - p.Y
@@ -437,7 +447,7 @@ local function lootChests(maxDist, waitBefore, isMidChest)
     end
 end
 
--- 360度扫描附近活着的敌对目标，不吃镜头朝向，也不误锁友方NPC
+-- 360度扫描附近活着的敌对目标：必须 SubKind == 5 且 o:IsHostile() == true，彻底排除亲信与剧情友军
 local function findNearestEnemy(maxDist)
     local p = getPlayerPos()
     if not p then return nil, 0 end
@@ -448,15 +458,13 @@ local function findNearestEnemy(maxDist)
         if type(len) ~= "number" then return end
         for i = 0, len - 1 do
             local o = Svc.Objects[i]
-            if o and o.Position and o.IsTargetable == true then
+            if o and o.Position and o.IsTargetable == true and o.SubKind == 5 then
                 local kind = tostring(o.ObjectKind)
                 if string.find(kind, "BattleNpc") or kind == "2" then
-                    local isEnemy = (o.SubKind == 5)
-                    if not isEnemy then
-                        pcall(function()
-                            if o.IsHostile == true then isEnemy = true end
-                        end)
-                    end
+                    local isEnemy = false
+                    pcall(function()
+                        if o:IsHostile() == true then isEnemy = true end
+                    end)
                     local alive = true
                     pcall(function()
                         if o.IsDead == true or (type(o.CurrentHp) == "number" and o.CurrentHp <= 0) then
@@ -519,7 +527,7 @@ local function waitCombat(engageTimeout, isBoss, note)
         if t >= lockDelay then
             local enemy, dist = findNearestEnemy(scanRange)
             if enemy then
-                lastSeenName = tostring(enemy.Name)
+                lastSeenName = objName(enemy)
                 if not triedLock then
                     log(string.format("%s 扫描到目标: %s (距 %.1f米)，锁定开怪", tag, lastSeenName, dist))
                     pcall(function() Svc.Targets.Target = enemy end)
