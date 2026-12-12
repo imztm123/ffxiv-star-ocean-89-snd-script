@@ -106,19 +106,6 @@ local function safeTp(x, y, z)
     return true
 end
 
-local function targetDistSq()
-    local p = getPlayerPos()
-    if not p then return nil end
-    return safe(function()
-        local t = Svc.Targets.Target
-        if t and t.Position then
-            local dx, dy, dz = t.Position.X - p.X, t.Position.Y - p.Y, t.Position.Z - p.Z
-            return dx * dx + dy * dy + dz * dz
-        end
-        return nil
-    end, nil)
-end
-
 local function countTrustNpcs(range)
     local p = getPlayerPos()
     if not p then return 0 end
@@ -393,29 +380,101 @@ local function lootChests(maxDist, waitBefore)
     end
 end
 
+-- 360度扫描附近活着的敌对目标，不吃镜头朝向，也不误锁友方NPC
+local function findNearestEnemy(maxDist)
+    local p = getPlayerPos()
+    if not p then return nil, 0 end
+    local best, bestD2 = nil, maxDist * maxDist
+
+    pcall(function()
+        local len = Svc.Objects.Length
+        if type(len) ~= "number" then return end
+        for i = 0, len - 1 do
+            local o = Svc.Objects[i]
+            if o and o.Position and o.IsTargetable == true then
+                local kind = tostring(o.ObjectKind)
+                if string.find(kind, "BattleNpc") or kind == "2" then
+                    local isEnemy = (o.SubKind == 5)
+                    if not isEnemy then
+                        pcall(function()
+                            if o.IsHostile == true then isEnemy = true end
+                        end)
+                    end
+                    local alive = true
+                    pcall(function()
+                        if o.IsDead == true or (type(o.CurrentHp) == "number" and o.CurrentHp <= 0) then
+                            alive = false
+                        end
+                    end)
+                    if isEnemy and alive then
+                        local pos = o.Position
+                        local dy = pos.Y - p.Y
+                        if math.abs(dy) <= 15.0 then
+                            local dx, dz = pos.X - p.X, pos.Z - p.Z
+                            local d2 = dx * dx + dy * dy + dz * dz
+                            if d2 <= bestD2 then
+                                best, bestD2 = o, d2
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end)
+
+    if best then return best, math.sqrt(bestD2) end
+    return nil, 0
+end
+
+local function approachEnemy(enemy)
+    local p = getPlayerPos()
+    local e = enemy.Position
+    if p and e then
+        local dx, dz = e.X - p.X, e.Z - p.Z
+        local hDist = math.sqrt(dx * dx + dz * dz)
+        if hDist > 4.0 then
+            local ratio = (hDist - 3.5) / hDist
+            local tx = p.X + dx * ratio
+            local tz = p.Z + dz * ratio
+            local ty = (math.abs(e.Y - p.Y) <= 5.0) and p.Y or e.Y
+            yield(string.format("/stp %.4f %.4f %.4f %d", tx, ty, tz, Config.ZoneId))
+            yield("/wait 0.5")
+        end
+    end
+    pcall(function() Svc.Targets.Target = enemy end)
+    yield("/wait 0.2")
+    pcall(function() Entity.Target:Interact() end)
+end
+
 local function fightBoss(engageTimeout, note)
     if note ~= "" then log("[Boss] 准备开打: " .. note) end
 
-    if not inCombat() then
-        pcall(function() Svc.Targets.Target = nil end)
-    end
+    local t = 0
+    local triedLock, triedApproach, triedGaction = false, false, false
+    local lastSeenName = nil
 
-    local t, triedTp = 0, false
     while not inCombat() and t < engageTimeout do
         if isDead() or getZone() ~= Config.ZoneId then return "abort" end
-        if t >= 1.0 then
-            if targetDistSq() == nil then
-                yield("/targetenemy")
-                yield("/wait 0.2")
-            end
-            local d2 = targetDistSq()
-            if d2 ~= nil then
-                if not triedTp and t >= 2.5 and d2 <= 1225.0 then
-                    yield("/ftptotar")
-                    yield("/wait 0.3")
-                    triedTp = true
+        if t >= 0.8 then
+            local enemy, dist = findNearestEnemy(40.0)
+            if enemy then
+                lastSeenName = tostring(enemy.Name)
+                if not triedLock then
+                    log(string.format("[Boss] 扫描到目标: %s (距 %.1f米)，锁定开怪", lastSeenName, dist))
+                    pcall(function() Svc.Targets.Target = enemy end)
+                    yield("/wait 0.2")
+                    pcall(function() Entity.Target:Interact() end)
+                    triedLock = true
+                elseif not triedApproach and t >= 2.5 then
+                    log("[Boss] 尚未进战，贴近目标开怪")
+                    approachEnemy(enemy)
+                    triedApproach = true
+                elseif not triedGaction and t >= 5.0 then
+                    pcall(function() Svc.Targets.Target = enemy end)
+                    yield("/wait 0.2")
+                    yield("/gaction 自动攻击")
+                    triedGaction = true
                 end
-                yield("/ac 自动攻击")
             end
         end
         yield("/wait 0.5")
@@ -423,7 +482,11 @@ local function fightBoss(engageTimeout, note)
     end
 
     if not inCombat() then
-        log("[Boss] 警告：没触发战斗，已原地停机（不退本），请检查位置或触发状态")
+        if not lastSeenName then
+            log("[Boss] 警告：周围 40 米内未扫到可攻击 Boss（请检查位置或触发状态），已原地停机不退本")
+        else
+            log("[Boss] 警告：已看到 " .. lastSeenName .. " 但仍未进战，已原地停机不退本，请检查 ACR 或目标状态")
+        end
         return "stop"
     end
 

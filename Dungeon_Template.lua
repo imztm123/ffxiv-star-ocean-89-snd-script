@@ -4,10 +4,11 @@
 
 -- ==================== 1. 基础配置 ====================
 local Config = {
-    ZoneId        = 0,          -- 必填：副本的地图ID (例如星海潜航是 978，军工要地是 1345)
+    ZoneId        = 0,          -- 必填：副本的地图ID (例如星海潜航是 978，军工要地是 1345，马利卡大井是 836)
     Name          = "新副本",    -- 聊天框提示用，随便填
     MaxRuns       = 50,         -- 刷几轮停
 
+    LootBossChest = true,       -- Boss开箱开关：true = 打完Boss自动摸箱，false = 不摸箱直接走（纯速刷经验可关）
     LootMidChests = false,      -- 道中自动开箱开关：true = 清完小怪顺手开周围箱子（适合清怪本），false = 关闭、只开Boss箱（闪击跳怪本务必填 false）
     MidChestRange = 45.0,       -- 道中宝箱扫描半径（米，仅 LootMidChests = true 时生效）；漏箱可调大，误引怪请调小
 
@@ -24,7 +25,7 @@ local Config = {
 --   s.Pull(x, y, z, 秒数, "备注")      拉怪/触发定点等待（期间防自动走位、突进拉偏或吞传送）
 --   s.WaitNpc(x, y, z, "备注")         等3个亲信队友传过来（默认最多等15秒，可再加秒数）
 --   s.Fight(x, y, z, "备注")           清小怪（打完脱战才走，开启 LootMidChests 时顺手摸周围道中箱子）
---   s.Boss(x, y, z, "老一")            打Boss，打完自动摸Boss箱子（若超时未进战会原地停机不退本）
+--   s.Boss(x, y, z, "老一")            打Boss，打完按配置摸箱（若超时未进战会原地停机不退本）
 --   s.Reset(x, y, z)                   回安全点脱战清仇恨
 --   s.ResetNpc(x, y, z, "备注")        先脱战，再等亲信传过来
 --   s.Chest(x, y, z)                   单独摸一次指定位置附近的箱子（箱子离清怪点太远时可手动补）
@@ -126,19 +127,6 @@ local function safeTp(x, y, z)
     end
     log(string.format("[警告] 传送3次仍未落到位 (距目标 %.1f米)", math.sqrt(distSqTo(x, y, z))))
     return true
-end
-
-local function targetDistSq()
-    local p = getPlayerPos()
-    if not p then return nil end
-    return safe(function()
-        local t = Svc.Targets.Target
-        if t and t.Position then
-            local dx, dy, dz = t.Position.X - p.X, t.Position.Y - p.Y, t.Position.Z - p.Z
-            return dx * dx + dy * dy + dz * dz
-        end
-        return nil
-    end, nil)
 end
 
 -- 等待期间盯紧坐标，偏离超过 2.5 米立刻拉回，防自动走位/突进拽跑或传送被吞
@@ -449,31 +437,105 @@ local function lootChests(maxDist, waitBefore, isMidChest)
     end
 end
 
-local function waitCombat(engageTimeout, attackDelay, tpDelay, tpRange, note, isBoss)
+-- 360度扫描附近活着的敌对目标，不吃镜头朝向，也不误锁友方NPC
+local function findNearestEnemy(maxDist)
+    local p = getPlayerPos()
+    if not p then return nil, 0 end
+    local best, bestD2 = nil, maxDist * maxDist
+
+    pcall(function()
+        local len = Svc.Objects.Length
+        if type(len) ~= "number" then return end
+        for i = 0, len - 1 do
+            local o = Svc.Objects[i]
+            if o and o.Position and o.IsTargetable == true then
+                local kind = tostring(o.ObjectKind)
+                if string.find(kind, "BattleNpc") or kind == "2" then
+                    local isEnemy = (o.SubKind == 5)
+                    if not isEnemy then
+                        pcall(function()
+                            if o.IsHostile == true then isEnemy = true end
+                        end)
+                    end
+                    local alive = true
+                    pcall(function()
+                        if o.IsDead == true or (type(o.CurrentHp) == "number" and o.CurrentHp <= 0) then
+                            alive = false
+                        end
+                    end)
+                    if isEnemy and alive then
+                        local pos = o.Position
+                        local dy = pos.Y - p.Y
+                        if math.abs(dy) <= 15.0 then
+                            local dx, dz = pos.X - p.X, pos.Z - p.Z
+                            local d2 = dx * dx + dy * dy + dz * dz
+                            if d2 <= bestD2 then
+                                best, bestD2 = o, d2
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end)
+
+    if best then return best, math.sqrt(bestD2) end
+    return nil, 0
+end
+
+local function approachEnemy(enemy)
+    local p = getPlayerPos()
+    local e = enemy.Position
+    if p and e then
+        local dx, dz = e.X - p.X, e.Z - p.Z
+        local hDist = math.sqrt(dx * dx + dz * dz)
+        if hDist > 4.0 then
+            local ratio = (hDist - 3.5) / hDist
+            local tx = p.X + dx * ratio
+            local tz = p.Z + dz * ratio
+            local ty = (math.abs(e.Y - p.Y) <= 5.0) and p.Y or e.Y
+            yield(string.format("/stp %.4f %.4f %.4f %d", tx, ty, tz, Config.ZoneId))
+            yield("/wait 0.5")
+        end
+    end
+    pcall(function() Svc.Targets.Target = enemy end)
+    yield("/wait 0.2")
+    pcall(function() Entity.Target:Interact() end)
+end
+
+local function waitCombat(engageTimeout, isBoss, note)
     local tag = isBoss and "[Boss]" or "[小怪]"
+    local scanRange = isBoss and 40.0 or 25.0
+    local lockDelay = isBoss and 0.8 or 0.5
+    local approachDelay = isBoss and 2.5 or 1.5
     if note ~= "" then log(tag .. " 准备开打: " .. note) end
 
-    if not inCombat() then
-        pcall(function() Svc.Targets.Target = nil end)
-    end
+    local t = 0
+    local triedLock, triedApproach, triedGaction = false, false, false
+    local lastSeenName = nil
 
-    local t, triedTp = 0, false
-    local tpRangeSq = tpRange * tpRange
     while not inCombat() and t < engageTimeout do
         if isDead() or getZone() ~= Config.ZoneId then return "abort" end
-        if t >= attackDelay then
-            if targetDistSq() == nil then
-                yield("/targetenemy")
-                yield("/wait 0.2")
-            end
-            local d2 = targetDistSq()
-            if d2 ~= nil then
-                if not triedTp and t >= tpDelay and d2 <= tpRangeSq then
-                    yield("/ftptotar")
-                    yield("/wait 0.3")
-                    triedTp = true
+        if t >= lockDelay then
+            local enemy, dist = findNearestEnemy(scanRange)
+            if enemy then
+                lastSeenName = tostring(enemy.Name)
+                if not triedLock then
+                    log(string.format("%s 扫描到目标: %s (距 %.1f米)，锁定开怪", tag, lastSeenName, dist))
+                    pcall(function() Svc.Targets.Target = enemy end)
+                    yield("/wait 0.2")
+                    pcall(function() Entity.Target:Interact() end)
+                    triedLock = true
+                elseif not triedApproach and t >= approachDelay then
+                    if isBoss then log(tag .. " 尚未进战，贴近目标开怪") end
+                    approachEnemy(enemy)
+                    triedApproach = true
+                elseif isBoss and not triedGaction and t >= 5.0 then
+                    pcall(function() Svc.Targets.Target = enemy end)
+                    yield("/wait 0.2")
+                    yield("/gaction 自动攻击")
+                    triedGaction = true
                 end
-                yield("/ac 自动攻击")
             end
         end
         yield("/wait 0.5")
@@ -482,7 +544,11 @@ local function waitCombat(engageTimeout, attackDelay, tpDelay, tpRange, note, is
 
     if not inCombat() then
         if isBoss then
-            log(tag .. " 警告：没触发战斗，已原地停机（不退本），请检查位置或是否漏怪")
+            if not lastSeenName then
+                log(tag .. " 警告：周围 40 米内未扫到可攻击 Boss（可能前段漏怪或卡触发），已原地停机不退本")
+            else
+                log(tag .. " 警告：已看到 " .. lastSeenName .. " 但仍未进战，已原地停机不退本，请检查 ACR 或目标状态")
+            end
             return "stop"
         end
         log(tag .. " 没触发战斗（可能已清空或未刷怪），继续下一步")
@@ -502,8 +568,13 @@ local function waitCombat(engageTimeout, attackDelay, tpDelay, tpRange, note, is
     end
 
     if isBoss then
-        log(tag .. " 击杀完成，摸箱")
-        lootChests(25.0, 1.5, false)
+        if Config.LootBossChest then
+            log(tag .. " 击杀完成，摸箱")
+            lootChests(25.0, 1.5, false)
+        else
+            log(tag .. " 击杀完成，跳过摸箱")
+            yield("/wait 2.0")
+        end
     else
         yield("/wait 1.0")
         while inCombat() do
@@ -608,10 +679,10 @@ local function runRoute()
             if inCombat() then waitClearAggro(10.0, 0.5) end
             waitTrustNpcs(p.sec)
         elseif p.kind == "fight" then
-            local status = waitCombat(p.sec, 0.5, 1.5, 20.0, p.note, false)
+            local status = waitCombat(p.sec, false, p.note)
             if status ~= "ok" then return status end
         elseif p.kind == "boss" then
-            local status = waitCombat(p.sec, 1.0, 2.5, 35.0, p.note, true)
+            local status = waitCombat(p.sec, true, p.note)
             if status ~= "ok" then return status end
         elseif p.kind == "chest" then
             lootChests(25.0, 0.5, false)

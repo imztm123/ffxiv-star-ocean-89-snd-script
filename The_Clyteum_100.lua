@@ -261,27 +261,6 @@ local function GetTargetName()
     return nil
 end
 
-local function GetTargetDistSq()
-    local pPos = GetPlayerPos()
-    if pPos == nil then
-        return nil
-    end
-    local ok, d2 = pcall(function()
-        local t = Svc.Targets.Target
-        if t ~= nil and t.Position ~= nil then
-            local dx = t.Position.X - pPos.X
-            local dy = t.Position.Y - pPos.Y
-            local dz = t.Position.Z - pPos.Z
-            return dx * dx + dy * dy + dz * dz
-        end
-        return nil
-    end)
-    if ok then
-        return d2
-    end
-    return nil
-end
-
 local function CheckNeedRepair(threshold)
     local ok, list = pcall(function()
         return Inventory.GetItemsInNeedOfRepairs(threshold)
@@ -594,31 +573,107 @@ local function LootNearbyChests(maxDist, waitBefore, isMidChest)
     end
 end
 
-local function HandleBattle(waitSec, label)
-    yield("/echo [战斗] 准备清理小怪: " .. label)
-    if not InCombat() then
-        pcall(function() Svc.Targets.Target = nil end)
+-- 360度扫描附近活着的敌对目标，不吃镜头朝向，也不误锁友方NPC
+local function FindNearestEnemy(maxDist)
+    local pPos = GetPlayerPos()
+    if pPos == nil then
+        return nil, 0
+    end
+    local best, bestD2 = nil, maxDist * maxDist
+
+    pcall(function()
+        local len = Svc.Objects.Length
+        if type(len) ~= "number" then
+            return
+        end
+        for i = 0, len - 1 do
+            local obj = Svc.Objects[i]
+            if obj ~= nil and obj.Position ~= nil and obj.IsTargetable == true then
+                local kindStr = tostring(obj.ObjectKind)
+                if string.find(kindStr, "BattleNpc") or kindStr == "2" then
+                    local isEnemy = (obj.SubKind == 5)
+                    if not isEnemy then
+                        pcall(function()
+                            if obj.IsHostile == true then
+                                isEnemy = true
+                            end
+                        end)
+                    end
+                    local alive = true
+                    pcall(function()
+                        if obj.IsDead == true or (type(obj.CurrentHp) == "number" and obj.CurrentHp <= 0) then
+                            alive = false
+                        end
+                    end)
+                    if isEnemy and alive then
+                        local pos = obj.Position
+                        local dy = pos.Y - pPos.Y
+                        if math.abs(dy) <= 15.0 then
+                            local dx = pos.X - pPos.X
+                            local dz = pos.Z - pPos.Z
+                            local d2 = dx * dx + dy * dy + dz * dz
+                            if d2 <= bestD2 then
+                                bestD2 = d2
+                                best = obj
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end)
+
+    if best ~= nil then
+        return best, math.sqrt(bestD2)
+    end
+    return nil, 0
+end
+
+local function ApproachEnemy(enemy)
+    local pPos = GetPlayerPos()
+    local ePos = enemy.Position
+    if pPos ~= nil and ePos ~= nil then
+        local dx = ePos.X - pPos.X
+        local dz = ePos.Z - pPos.Z
+        local hDist = math.sqrt(dx * dx + dz * dz)
+        if hDist > 4.0 then
+            local ratio = (hDist - 3.5) / hDist
+            local tx = pPos.X + dx * ratio
+            local tz = pPos.Z + dz * ratio
+            local ty = (math.abs(ePos.Y - pPos.Y) <= 5.0) and pPos.Y or ePos.Y
+            yield(string.format("/stp %.4f %.4f %.4f %d", tx, ty, tz, ZONE_ID))
+            yield("/wait 0.5")
+        end
     end
 
+    pcall(function() Svc.Targets.Target = enemy end)
+    yield("/wait 0.2")
+    pcall(function() Entity.Target:Interact() end)
+end
+
+local function HandleBattle(waitSec, label)
+    yield("/echo [战斗] 准备清理小怪: " .. label)
     local waited = 0
-    local triedTp = false
+    local triedLock = false
+    local triedApproach = false
+
     while not InCombat() and waited < waitSec do
         if IsDead() or GetZoneId() ~= ZONE_ID then
             return false
         end
         if waited >= 0.5 then
-            if GetTargetDistSq() == nil then
-                yield("/targetenemy")
-                yield("/wait 0.2")
-            end
-            local d2 = GetTargetDistSq()
-            if d2 ~= nil then
-                if not triedTp and waited >= 1.5 and d2 <= 400.0 then
-                    yield("/ftptotar")
-                    yield("/wait 0.3")
-                    triedTp = true
+            local enemy, dist = FindNearestEnemy(25.0)
+            if enemy ~= nil then
+                if not triedLock then
+                    yield(string.format("/echo [战斗] 锁定小怪: %s (距 %.1f米)", tostring(enemy.Name), dist))
+                    pcall(function() Svc.Targets.Target = enemy end)
+                    yield("/wait 0.2")
+                    pcall(function() Entity.Target:Interact() end)
+                    triedLock = true
+                elseif not triedApproach and waited >= 1.5 then
+                    ApproachEnemy(enemy)
+                    triedApproach = true
                 end
-                yield("/ac 自动攻击")
             end
         end
         yield("/wait 0.5")
@@ -661,29 +716,36 @@ end
 
 local function HandleBoss(waitSec, label)
     yield("/echo [阶段] 已抵达 " .. label .. " 身前，准备开打")
-    if not InCombat() then
-        pcall(function() Svc.Targets.Target = nil end)
-    end
-
     local waited = 0
-    local triedTp = false
+    local triedLock = false
+    local triedApproach = false
+    local triedGaction = false
+    local lastSeenName = nil
+
     while not InCombat() and waited < waitSec do
         if IsDead() or GetZoneId() ~= ZONE_ID then
             return "abort"
         end
-        if waited >= 1.0 then
-            if GetTargetDistSq() == nil then
-                yield("/targetenemy")
-                yield("/wait 0.2")
-            end
-            local d2 = GetTargetDistSq()
-            if d2 ~= nil then
-                if not triedTp and waited >= 2.5 and d2 <= 1225.0 then
-                    yield("/ftptotar")
-                    yield("/wait 0.3")
-                    triedTp = true
+        if waited >= 0.8 then
+            local enemy, dist = FindNearestEnemy(40.0)
+            if enemy ~= nil then
+                lastSeenName = tostring(enemy.Name)
+                if not triedLock then
+                    yield(string.format("/echo [阶段] 扫描到目标: %s (距 %.1f米)，锁定开怪", lastSeenName, dist))
+                    pcall(function() Svc.Targets.Target = enemy end)
+                    yield("/wait 0.2")
+                    pcall(function() Entity.Target:Interact() end)
+                    triedLock = true
+                elseif not triedApproach and waited >= 2.5 then
+                    yield("/echo [阶段] 尚未进战，贴近目标开怪")
+                    ApproachEnemy(enemy)
+                    triedApproach = true
+                elseif not triedGaction and waited >= 5.0 then
+                    pcall(function() Svc.Targets.Target = enemy end)
+                    yield("/wait 0.2")
+                    yield("/gaction 自动攻击")
+                    triedGaction = true
                 end
-                yield("/ac 自动攻击")
             end
         end
         yield("/wait 0.5")
@@ -691,7 +753,11 @@ local function HandleBoss(waitSec, label)
     end
 
     if not InCombat() then
-        yield("/echo [阶段] 警告：" .. label .. " 未触发战斗，已原地停机（不退本），请检查位置或是否漏怪")
+        if lastSeenName == nil then
+            yield("/echo [阶段] 警告：" .. label .. " 周围 40 米内未扫到可攻击 Boss（说明 Boss 确实未刷新，前段有漏怪），已原地停机不退本")
+        else
+            yield("/echo [阶段] 警告：已看到 " .. lastSeenName .. " 但仍未进战，已原地停机不退本，请检查 ACR 或目标状态")
+        end
         return "stop"
     end
 
