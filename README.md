@@ -305,23 +305,60 @@ end
 
 | 文件 | 说明 |
 | --- | --- |
-| `Malikahs_Well_77.lua` | 77 级「马利卡大井」老三速刷脚本（682 行） |
-| `Star_ocean_89.lua` | 89 级「星海潜航」闪击练级脚本（892 行） |
-| `The_Clyteum_100.lua` | 100 级「军工要地」自动刷本脚本（1015 行） |
-| `Dungeon_Template.lua` | 通用副本模板，改 Config + Route 即可套新副本（794 行） |
+| `Malikahs_Well_77.lua` | 77 级「马利卡大井」老三速刷脚本（829 行） |
+| `Star_ocean_89.lua` | 89 级「星海潜航」闪击练级脚本（867 行） |
+| `The_Clyteum_100.lua` | 100 级「军工要地」自动刷本脚本（868 行） |
+| `Dungeon_Template.lua` | 通用副本模板，改 Config + Route 即可套新副本（849 行） |
 | `README.md` | 本说明文档 |
 
 所有脚本均为 **UTF-8 无 BOM / CRLF**，可直接被 SND 的 GitHub 导入读取。
 
 ---
 
+## 🧬 统一架构说明（四份脚本同构）
+
+四份脚本现在是**同一套骨架**，每份都是 39 个同名函数，只有 `Config` 和 `Route(Step)` 的内容不同。以后哪个本出 bug，改完一份就能照搬到另外三份。
+
+```
+┌─ Config（你要改的）           ZoneId / Name / MaxRuns / 箱子开关 / 修理配置
+├─ Route(Step)（你要改的）      用 s.Wait / s.Pull / s.WaitNpc / s.Fight / s.Boss / s.Reset / s.ResetNpc / s.Chest / s.Cutscene 写路线
+│                               ↓ 只是登记进 plan 表，加载时不发任何指令
+├─ 工具层                       getZone / cond / addonOk / inCombat / isDead / isBusy / objName / objMaxHp
+│                              getPlayerPos / distSqTo / isNearPos / safeTp / waitPinned / waitUntil / parseArgs
+├─ 感知层                       countTrustNpcs / waitTrustNpcs / waitClearAggro
+├─ 修理层                       checkRepair / repairBySelf / repairByNpc / autoRepair
+├─ 开箱层                       isChestOpenable / findChest / lootChests（整轮 runLootedChests 去重）
+├─ 战斗层                       isValidEnemyObj / hasValidEnemyTarget / findNearestEnemy / approachEnemy
+│                              / maintainCombatTarget / waitCombat
+├─ 进出本层                     queueDuty / leaveDuty（都带超时与重试）
+└─ 主循环                       每轮：修理 → 排本 → runRoute → 退本，任一环节失败就停机
+```
+
+### 这版新增的「卡死防护」
+
+| 环节 | 之前的风险 | 现在的行为 |
+| --- | --- | --- |
+| **排本** `queueDuty` | 读图慢时脚本会继续往下跑，刚落地就被当成打完了 | 读图最多等 **25 秒**，超时返回 `false` → 本轮跳过，主循环 `wait 2s` 后重新判断所在地图 |
+| **退本** `leaveDuty` | 一次点不掉就卡在副本里干等 | 菜单最多重试 **10 次**（每次给 4 秒生效），10 次都没退出来就 `return false` → 主循环 `stopAll` **停机**，不傻站着 |
+| **暴毙退本** | 复活黑屏期间退本菜单会被吞 | 退本前先等 `isDead()` / `isBusy()` 结束（最多 15 秒），再点搜索器 |
+| **主循环** | 排本/退本失败后继续刷下一轮，越卡越乱 | 每一步都有返回值：`readyInDuty` / `runRoute` 的 `ok`·`stop`·`abort` / `leaveDuty` 的 bool，任一处失败即 `break` |
+
+---
+
 ## 🔄 更新日志
 
+### 2026-12-13（凌晨）· 四份脚本架构统一 + 进退本防卡死
+- **架构统一**：89 本 / 100 本 / 77 本 / 模板现在都是同一套骨架（Config + Route(Step) + plan/unRoute + 39 个同名函数），从 89 本里删坐标改路线的时代结束——以后修 bug 改一份、照搬其余三份即可。
+- **排本加超时**：queueDuty 等读图最多 **25 秒**，超时 eturn false，主循环跳过本轮并重新判断所在地图，不会出现「刚落地就被当成打完直接秒退」。
+- **退本加重试**：leaveDuty 菜单最多重试 **10 次**（每次 4 秒生效），10 次都退不出来就 eturn false → 主循环停机，不再卡在副本里干等。
+- **暴毙也能正常退本**：退本前先等死亡/读条状态结束（≤15 秒），复活黑屏不会再吞掉退本菜单。
+- **注释重写**：全部换成口语化说明（"先站商人脸上敲个 /tpsave"、"重试 10 次都没退出来，先停机省得傻站着"），改配置时不用再猜字段含义。
+
 ### 2026-12-12（深夜·三次）· 索敌优化 + 稳目标机制（四份脚本同步）
-- **不再索到门口没刷的怪**：Boss 扫描半径 \40 米 → 30 米\，并新增 \preferMaxHp\ —— 打 Boss 时在候选里**优先锁 \MaxHp\ 最高的那个**（读不到 \MaxHp\ 才回退按距离最近），闪击本里门口那几只残血小怪、远处待刷的怪不会再被优先选中。
-- **统一敌对判定收口到** \IsValidEnemyObj\：\IsTargetable\ + \SubKind == 5\ + \BattleNpc\ + \o:IsHostile()\ + 存活，四项全过才算候选；战斗中重锁时额外要求 \StatusFlags\ 里有 \InCombat\，不会锁到紫线外跳过的小怪。
-- **新增稳目标机制** \maintainCombatTarget\：战斗中每 0.5s 检查一次「当前目标是否仍是有效敌对且已进战」，**连续 1 秒没有有效目标就静默补锁**最近的已进战敌人，并打一行 \战斗中掉目标，自动重锁: XXX\。掉目标（被 ACR 抢走、目标死亡、被 Bossmod 清目标）不会让输出停摆，也不会误锁到外面。
-- **锁定也更严**：\hasValidEnemyTarget\ 用于判断「当前目标还算不算数」，\waitCombat\ 的进战循环与小怪二段脱战循环都接入了稳目标逻辑。
+- **不再索到门口没刷的怪**：Boss 扫描半径 `40 米 → 30 米`，并新增 `preferMaxHp` —— 打 Boss 时在候选里**优先锁 `MaxHp` 最高的那个**（读不到 `MaxHp` 才回退按距离最近），闪击本里门口那几只残血小怪、远处待刷的怪不会再被优先选中。
+- **统一敌对判定收口到** `IsValidEnemyObj`：`IsTargetable` + `SubKind == 5` + `BattleNpc` + `o:IsHostile()` + 存活，四项全过才算候选；战斗中重锁时额外要求 `StatusFlags` 里有 `InCombat`，不会锁到紫线外跳过的小怪。
+- **新增稳目标机制** `maintainCombatTarget`：战斗中每 0.5s 检查一次「当前目标是否仍是有效敌对且已进战」，**连续 1 秒没有有效目标就静默补锁**最近的已进战敌人，并打一行 `战斗中掉目标，自动重锁: XXX`。掉目标（被 ACR 抢走、目标死亡、被 Bossmod 清目标）不会让输出停摆，也不会误锁到外面。
+- **锁定也更严**：`hasValidEnemyTarget` 用于判断「当前目标还算不算数」，`waitCombat` 的进战循环与小怪二段脱战循环都接入了稳目标逻辑。
 ### 2026-12-12（深夜·二次）· 敌我 NPC 区分（四份脚本同步）
 - **索敌前先判敌我**：`FindNearestEnemy` 现在在对象筛选阶段就硬性要求 `o.SubKind == 5`（BattleNpc 里真正能打的子类型），并额外用方法调用 `o:IsHostile() == true` 二次确认敌对。亲信队友（`SubKind == 9`）、友方 NPC、中立物件一律进不了候选，不会出现「传送到亲信身上然后一直不开怪」。
 - **名称读取修正**：新增 `objName` / `GetObjName`，正确取 `o.Name.TextValue`（`SeString` 的文本）后再 `tostring`，之前直接 `tostring(o.Name)` 在部分对象上会拿到类型名而不是真实名字——影响箱子名判断和日志里的目标名。

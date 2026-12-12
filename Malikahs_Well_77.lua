@@ -1,20 +1,22 @@
--- FF14 国服 77级 马利卡大井 (地图ID: 836) 闪击老三完整脚本
--- 需求工具：国服中文客户端 / SomethingNeedDoing v15.20 / XteleportOnline / Bossmod / 任意ACR
--- 用法：把剧情辅助器快捷键设为 [ ，提前手动打开选中一次【马利卡大井】再启动；确认 Bossmod 已启用该副本模块。
+-- 77级 马利卡大井 (地图ID: 836) 闪击老三自动刷本脚本
+-- 环境：国服客户端 / SomethingNeedDoing v15.20 / XteleportOnline / Bossmod / 任意ACR
+-- 准备：把剧情辅助器快捷键绑成 [ (OEM_4)，提前手动打开选中一次【马利卡大井】再启动；确认 Bossmod 开着该本模块。
 
 -- ==================== 1. 基础配置 ====================
 local Config = {
-    ZoneId        = 836,        -- 副本的地图ID（马利卡大井 = 836）
+    ZoneId        = 836,        -- 地图ID，马利卡大井固定 836
     Name          = "马利卡大井",
-    MaxRuns       = 50,         -- 刷几轮停
+    MaxRuns       = 50,         -- 最多刷几轮停手
 
-    LootBossChest = true,       -- 打完老三后是否开箱：true = 自动开老三箱子，false = 不开箱直接退本（纯速刷经验/亲信等级推荐）
+    LootBossChest = true,       -- 老三箱子开关：true = 打完自动摸，false = 不摸直接退（纯速刷经验/亲信等级推荐改 false）
+    LootMidChests = false,      -- 闪击跳怪本务必保持 false
+    MidChestRange = 45.0,       -- 占位配置，闪击本用不上
 
-    RepairAt      = 30,         -- 耐久低于多少%才修
-    RepairMode    = "npc",      -- "npc" 找商人修 / "self" 自己用暗物质修
-    NpcName       = "杂用商人",  -- 找NPC修时的目标名字（提前站它旁边）
-    NpcMenuIndex  = 5,          -- NPC对话里“修理”排第几项，从0开始数（纯修理工没菜单填0）
-    UseTpLoad     = false,      -- 怕退本偏移够不到NPC，可先在NPC旁 /tpsave，再把这里改 true
+    RepairAt      = 30,         -- 装备耐久掉到多少%以下才修
+    RepairMode    = "npc",      -- "npc" 找商人修 / "self" 自己掏暗物质修
+    NpcName       = "杂用商人",  -- 找商人修时的目标名字（退本后得在它附近）
+    NpcMenuIndex  = 5,          -- NPC对话菜单里“修理”排第几项，从0开始数（纯修理工没菜单就填0）
+    UseTpLoad     = false,      -- 怕退本歪太远够不着商人，先站商人脸上敲个 /tpsave，再把这里改 true
 }
 
 -- ==================== 2. 副本路线 ====================
@@ -25,7 +27,7 @@ local function Route(s)
     s.Boss(196.23706, -93.3999, -93.299576, 12.0, "老三")
 end
 
--- ==================== 以下为通用逻辑，一般不用动 ====================
+-- ==================== 3. 通用底层（所有副本共用，不用动） ====================
 
 local function log(msg)
     yield("/echo " .. msg)
@@ -86,6 +88,7 @@ local function parseArgs(a, b, defaultSec)
     return b or defaultSec, a or ""
 end
 
+-- 优先走 Entity.Player，新版插件里 LocalPlayer 偶尔会读空
 local function getPlayerPos()
     return safe(function()
         if Entity and Entity.Player and Entity.Player.Position then
@@ -105,6 +108,7 @@ local function distSqTo(x, y, z)
     return dx * dx + dy * dy + dz * dz
 end
 
+-- 水平 3 米、高差 12 米内就算落到位，给高空中转点留点自由落体余地
 local function isNearPos(x, y, z)
     local p = getPlayerPos()
     if not p then return true end
@@ -119,10 +123,26 @@ local function safeTp(x, y, z)
         yield("/wait 0.45")
         if isNearPos(x, y, z) then return true end
     end
-    log(string.format("[警告] 传送3次仍未落到位 (距目标 %.1f米)", math.sqrt(distSqTo(x, y, z))))
+    log(string.format("[传送] 试了3次还没落到位 (离目标还有 %.1f米)，先硬着头皮往下走", math.sqrt(distSqTo(x, y, z))))
     return true
 end
 
+-- 拉怪点钉死坐标，偏出去 2.5 米就拽回来，防 ACR 突进或自动走位跑歪
+local function waitPinned(x, y, z, sec)
+    local t, step = 0, 0.35
+    while t < sec do
+        if getZone() ~= Config.ZoneId or isDead() then return end
+        if distSqTo(x, y, z) > 6.25 then
+            yield(string.format("/stp %.4f %.4f %.4f %d", x, y, z, Config.ZoneId))
+        end
+        local dt = math.min(step, sec - t)
+        if dt <= 0 then break end
+        yield(string.format("/wait %.2f", dt))
+        t = t + dt
+    end
+end
+
+-- 亲信本里小队列表是空的，直接扫对象表里 SubKind == 9 的队友
 local function countTrustNpcs(range)
     local p = getPlayerPos()
     if not p then return 0 end
@@ -154,13 +174,26 @@ local function waitTrustNpcs(timeout)
         if getZone() ~= Config.ZoneId or isDead() then return end
         local n = countTrustNpcs(15.0)
         if n >= 3 then
-            log(string.format("[路线] 亲信已到位 (%d/3, %.1fs)", n, t))
+            log(string.format("[队友] 亲信全传过来了 (%d/3, 等了 %.1f秒)", n, t))
             return
         end
         yield("/wait 0.3")
         t = t + 0.3
     end
-    log(string.format("[路线] 等亲信超时 (当前 %d/3)，继续走", countTrustNpcs(15.0)))
+    log(string.format("[队友] 等超时了只到了 %d/3，不等了先走", countTrustNpcs(15.0)))
+end
+
+local function waitClearAggro(timeout, settleSec)
+    log("[拉脱] 等脱战清仇恨...")
+    local t = 0
+    while inCombat() and t < timeout do
+        if getZone() ~= Config.ZoneId or isDead() then return end
+        yield("/wait 0.3")
+        t = t + 0.3
+    end
+    if settleSec and settleSec > 0 then
+        yield("/wait " .. tostring(settleSec))
+    end
 end
 
 -- -------------------- 修理 --------------------
@@ -173,7 +206,7 @@ local function checkRepair(threshold)
 end
 
 local function repairBySelf()
-    log("[修理] 准备自修...")
+    log("[修理] 自己动手修一下装备...")
     waitUntil(function() return not isBusy() and not inCombat() end, 5.0, 0.3)
 
     local cmds = { "/gaction 修理", "/通用技能 修理", "/gaction 修理" }
@@ -184,7 +217,7 @@ local function repairBySelf()
     end
 
     if not addonOk("Repair") then
-        log("[修理] 没打开修理面板，检查下是不是在坐骑上或忙碌中")
+        log("[修理] 修理窗口没弹出来，看一眼是不是骑着坐骑或者卡忙碌了")
         return false
     end
 
@@ -216,16 +249,16 @@ local function repairBySelf()
 
     local stillNeed, left = checkRepair(Config.RepairAt)
     if stillNeed then
-        log(string.format("[修理] 自修没成功，还有 %d 件低于 %d%%，检查暗物质或生产等级", left, Config.RepairAt))
+        log(string.format("[修理] 自修没修完，还有 %d 件低于 %d%%，查一下暗物质够不够或生产等级", left, Config.RepairAt))
         return false
     end
 
-    log("[修理] 自修完成")
+    log("[修理] 自修搞定！")
     return true
 end
 
 local function repairByNpc()
-    log("[修理] 找 " .. Config.NpcName .. " 修装备...")
+    log("[修理] 找 " .. Config.NpcName .. " 修下装备...")
     waitUntil(function() return not isBusy() and not inCombat() end, 5.0, 0.3)
 
     if Config.UseTpLoad then
@@ -236,7 +269,7 @@ local function repairByNpc()
     yield("/target " .. Config.NpcName)
     yield("/wait 0.3")
     if not targetName() then
-        log("[修理] 附近没找到【" .. Config.NpcName .. "】")
+        log("[修理] 附近没找着【" .. Config.NpcName .. "】，修不了")
         return false
     end
 
@@ -262,7 +295,7 @@ local function repairByNpc()
     end
 
     if not waitUntil(function() return addonOk("Repair") end, 3.0, 0.2) then
-        log("[修理] 对话了但没弹出修理界面，检查 NpcMenuIndex 填得对不对")
+        log("[修理] 对上话了但没打开修理界面，检查一下 NpcMenuIndex 行号对不对")
         return false
     end
 
@@ -292,28 +325,28 @@ local function repairByNpc()
 
     local stillNeed, left = checkRepair(Config.RepairAt)
     if stillNeed then
-        log(string.format("[修理] NPC修理没成功，还有 %d 件低于 %d%%", left, Config.RepairAt))
+        log(string.format("[修理] 找商人没修完，还有 %d 件低于 %d%%，看看是不是金币不够", left, Config.RepairAt))
         return false
     end
 
-    log("[修理] NPC修理完成")
+    log("[修理] 修完了，准备继续刷！")
     return true
 end
 
 local function autoRepair()
     local need, count = checkRepair(Config.RepairAt)
     if not need then
-        log(string.format("[修理] 耐久都高于 %d%%，直接排本", Config.RepairAt))
+        log(string.format("[修理] 耐久都还在 %d%% 以上，直接排本", Config.RepairAt))
         return true
     end
-    log(string.format("[修理] 有 %d 件装备低于 %d%%，开始修理 (%s)", count, Config.RepairAt, Config.RepairMode))
+    log(string.format("[修理] 有 %d 件装备耐久低于 %d%% 了，先修一下 (%s)", count, Config.RepairAt, Config.RepairMode))
     if Config.RepairMode == "npc" then return repairByNpc() end
     if Config.RepairMode == "self" then return repairBySelf() end
-    log("[修理] RepairMode 只能填 npc 或 self")
+    log("[修理] RepairMode 填错了，只能写 npc 或者 self")
     return false
 end
 
--- -------------------- 摸箱 & Boss --------------------
+-- -------------------- 摸箱 & 战斗 --------------------
 local runLootedChests = {}
 
 local function isChestOpenable(o)
@@ -351,21 +384,26 @@ local function findChest(maxDist, skip)
     return best
 end
 
-local function lootChests(maxDist, waitBefore)
+-- 飞到箱子 3 米内选中再调内置 Interact，本轮摸过的箱子记账，防重复绿装反复点
+local function lootChests(maxDist, waitBefore, isMidChest)
     maxDist = maxDist or 25.0
     if waitBefore and waitBefore > 0 then
         yield(string.format("/wait %.2f", waitBefore))
     end
 
-    for _ = 1, 4 do
+    for _ = 1, 6 do
         if getZone() ~= Config.ZoneId or isDead() then return end
+        if isMidChest and inCombat() then
+            log("[摸箱] 突然进战了，先不摸道中箱子了")
+            return
+        end
 
         local chest = findChest(maxDist, runLootedChests)
         if not chest then break end
 
         local pos = chest.Position
         local key = string.format("%.1f_%.1f_%.1f", pos.X, pos.Y, pos.Z)
-        log("[宝箱] 开启Boss宝箱...")
+        log(string.format("[摸箱] 顺手开个%s箱子...", isMidChest and "道中" or "Boss"))
 
         local interacted = false
         for _ = 1, 2 do
@@ -392,12 +430,12 @@ local function lootChests(maxDist, waitBefore)
 
         runLootedChests[key] = true
         if not interacted then
-            log("[宝箱] 两次未能靠近或选中该宝箱，跳过")
+            log("[摸箱] 试了两次都没凑到箱子脸上，不管了直接跳过")
         end
     end
 end
 
--- 统一敌对判定：必须 SubKind == 5 且 o:IsHostile() == true；战斗中重锁时额外要求已进战(InCombat)
+-- 敌我判定：必须 SubKind == 5 且 o:IsHostile() == true；战斗中补锁再卡一道 InCombat 防跨紫线锁墙外小怪
 local function isValidEnemyObj(o, requireInCombat)
     if not o then return false end
     local ok, basic = pcall(function()
@@ -427,7 +465,7 @@ local function hasValidEnemyTarget(requireInCombat)
     return isValidEnemyObj(t, requireInCombat)
 end
 
--- 360度扫描附近活着的敌对目标；开Boss时优先按 MaxHp 最高锁定，读不到 MaxHp 自动回退为按距离最近
+-- 360度扫敌不吃镜头朝向；开 Boss 时优先按 MaxHp 最高的挑，读不到血量上限自动按最近的挑
 local function findNearestEnemy(maxDist, requireInCombat, preferMaxHp)
     local p = getPlayerPos()
     if not p then return nil, 0 end
@@ -484,14 +522,14 @@ local function approachEnemy(enemy)
     pcall(function() Entity.Target:Interact() end)
 end
 
--- 战斗中掉目标兜底：连续 1 秒无有效“已进战”敌对目标时静默补锁，防止跨紫线锁到外面跳过的小怪
+-- 战斗中连续 1 秒没锁着正在打的怪，就静默帮忙补锁回来，绝不乱传抢走位
 local function maintainCombatTarget(noTargetSec, scanRange, tag)
     if hasValidEnemyTarget(true) then return 0 end
     noTargetSec = noTargetSec + 0.5
     if noTargetSec >= 1.0 then
         local enemy = findNearestEnemy(scanRange, true, false)
         if enemy then
-            log(string.format("%s 战斗中掉目标，自动重锁: %s", tag, objName(enemy)))
+            log(string.format("%s 目标掉了，帮忙重新锁上: %s", tag, objName(enemy)))
             pcall(function() Svc.Targets.Target = enemy end)
             return 0
         end
@@ -499,8 +537,13 @@ local function maintainCombatTarget(noTargetSec, scanRange, tag)
     return noTargetSec
 end
 
-local function fightBoss(engageTimeout, note)
-    if note ~= "" then log("[Boss] 准备开打: " .. note) end
+local function waitCombat(engageTimeout, isBoss, note)
+    local tag = isBoss and "[Boss]" or "[小怪]"
+    local scanRange = isBoss and 30.0 or 25.0
+    local retargetRange = isBoss and 40.0 or 30.0
+    local lockDelay = isBoss and 0.8 or 0.5
+    local approachDelay = isBoss and 2.5 or 1.5
+    if note ~= "" then log(tag .. " 到了准备开打: " .. note) end
 
     local t = 0
     local triedLock, triedApproach, triedGaction = false, false, false
@@ -508,21 +551,21 @@ local function fightBoss(engageTimeout, note)
 
     while not inCombat() and t < engageTimeout do
         if isDead() or getZone() ~= Config.ZoneId then return "abort" end
-        if t >= 0.8 then
-            local enemy, dist = findNearestEnemy(30.0, false, true)
+        if t >= lockDelay then
+            local enemy, dist = findNearestEnemy(scanRange, false, isBoss)
             if enemy then
                 lastSeenName = objName(enemy)
                 if not triedLock then
-                    log(string.format("[Boss] 扫描到目标: %s (距 %.1f米)，锁定开怪", lastSeenName, dist))
+                    log(string.format("%s 锁上目标: %s (距 %.1f米)", tag, lastSeenName, dist))
                     pcall(function() Svc.Targets.Target = enemy end)
                     yield("/wait 0.2")
                     pcall(function() Entity.Target:Interact() end)
                     triedLock = true
-                elseif not triedApproach and t >= 2.5 then
-                    log("[Boss] 尚未进战，贴近目标开怪")
+                elseif not triedApproach and t >= approachDelay then
+                    if isBoss then log(tag .. " 还没开上怪，贴脸过去开") end
                     approachEnemy(enemy)
                     triedApproach = true
-                elseif not triedGaction and t >= 5.0 then
+                elseif isBoss and not triedGaction and t >= 5.0 then
                     pcall(function() Svc.Targets.Target = enemy end)
                     yield("/wait 0.2")
                     yield("/gaction 自动攻击")
@@ -535,50 +578,87 @@ local function fightBoss(engageTimeout, note)
     end
 
     if not inCombat() then
-        if not lastSeenName then
-            log("[Boss] 警告：周围 30 米内未扫到可攻击 Boss（请检查位置或触发状态），已原地停机不退本")
-        else
-            log("[Boss] 警告：已看到 " .. lastSeenName .. " 但仍未进战，已原地停机不退本，请检查 ACR 或目标状态")
+        if isDead() or getZone() ~= Config.ZoneId then return "abort" end
+        if isBoss then
+            if not lastSeenName then
+                log(tag .. " 周围30米没看到Boss，检查下位置或触发状态，原地停机不退本")
+            else
+                log(tag .. " 明明看到 " .. lastSeenName .. " 了但一直没进战，原地停机不退本，检查下ACR")
+            end
+            return "stop"
         end
-        return "stop"
+        log(tag .. " 这波没进战（可能早清干净了），接着走")
+        if Config.LootMidChests then
+            lootChests(Config.MidChestRange, 0.3, true)
+        end
+        return "ok"
     end
 
     local noTargetSec = 0
     while inCombat() do
-        if isDead() then
-            log("[Boss] 阵亡，结束本轮")
+        if isDead() or getZone() ~= Config.ZoneId then
+            log(tag .. " 人没了，这轮先作废")
             return "abort"
         end
-        if getZone() ~= Config.ZoneId then return "abort" end
-        noTargetSec = maintainCombatTarget(noTargetSec, 40.0, "[Boss]")
+        noTargetSec = maintainCombatTarget(noTargetSec, retargetRange, tag)
         yield("/wait 0.5")
     end
 
-    if Config.LootBossChest then
-        log("[Boss] 击杀完成，摸箱")
-        lootChests(25.0, 1.5)
+    -- 亲信本一死秒脱战，跳出战斗循环后补查一次防漏判
+    if isDead() or getZone() ~= Config.ZoneId then
+        log(tag .. " 人没了，这轮先作废")
+        return "abort"
+    end
+
+    if isBoss then
+        if Config.LootBossChest then
+            log(tag .. " 放倒了，摸个箱子")
+            lootChests(25.0, 1.5, false)
+        else
+            log(tag .. " 放倒了，不摸箱歇两秒")
+            yield("/wait 2.0")
+        end
     else
-        log("[Boss] 击杀完成，等待结算后退本")
-        yield("/wait 2.0")
+        yield("/wait 1.0")
+        if isDead() or getZone() ~= Config.ZoneId then
+            log(tag .. " 人没了，这轮先作废")
+            return "abort"
+        end
+        noTargetSec = 0
+        while inCombat() do
+            if isDead() or getZone() ~= Config.ZoneId then
+                log(tag .. " 人没了，这轮先作废")
+                return "abort"
+            end
+            noTargetSec = maintainCombatTarget(noTargetSec, retargetRange, tag)
+            yield("/wait 0.5")
+        end
+        if isDead() or getZone() ~= Config.ZoneId then
+            log(tag .. " 人没了，这轮先作废")
+            return "abort"
+        end
+        if Config.LootMidChests then
+            lootChests(Config.MidChestRange, 0.3, true)
+        end
     end
     return "ok"
 end
 
 -- -------------------- 进出副本 --------------------
 local function queueDuty()
-    log("[排本] 打开剧情辅助器")
+    log("[排本] 敲开剧情辅助器进本")
     if not addonOk("DawnStory") then
         yield("/send OEM_4")
     end
     if not waitUntil(function() return addonOk("DawnStory") end, 3.0, 0.2) then
-        log("[排本] 没弹出剧情辅助器，检查游戏窗口有没有激活")
-        return
+        log("[排本] 面板没弹出来，看下游戏窗口是不是被切到后台了")
+        return false
     end
     yield("/wait 0.8")
 
     for i = 1, 3 do
         if getZone() == Config.ZoneId or isBusy() or addonOk("ContentsFinderConfirm") then break end
-        log(string.format("[排本] 尝试点击进入 (%d/3)", i))
+        log(string.format("[排本] 点进入 (%d/3)", i))
         yield("/callback DawnStory true 14")
         yield("/wait 1.5")
     end
@@ -592,26 +672,56 @@ local function queueDuty()
         end
     end
 
-    waitUntil(function() return getZone() == Config.ZoneId and not isBusy() end, 20.0, 0.5)
+    -- 读图最多等 25 秒，超时不强行往下跑，免得刚落地被当成打完了直接秒退
+    if not waitUntil(function() return getZone() == Config.ZoneId and not isBusy() end, 25.0, 0.5) then
+        log("[排本] 25秒还没读完图进本，这轮先等等再看")
+        return false
+    end
     yield("/wait 3.0")
+    return true
 end
 
 local function leaveDuty()
-    log("[退本] 本轮结束，退出副本")
-    if not addonOk("ContentsFinderMenu") then
-        yield("/任务搜索器")
+    -- 万一是暴毙中止的，先等复活黑屏过完，免得把退本菜单吞掉
+    if isDead() or isBusy() then
+        waitUntil(function() return (not isDead() and not isBusy()) or getZone() ~= Config.ZoneId end, 15.0, 0.5)
+        yield("/wait 1.0")
     end
-    if waitUntil(function() return addonOk("ContentsFinderMenu") end, 3.0, 0.2) then
-        yield("/callback ContentsFinderMenu true 0")
-        yield("/wait 0.5")
-        if addonOk("SelectYesno") then
-            yield("/callback SelectYesno true 0")
+    if getZone() ~= Config.ZoneId then
+        waitUntil(function() return not isBusy() end, 25.0, 0.5)
+        yield("/wait 2.0")
+        return true
+    end
+
+    log("[退本] 这轮结束，退本撤人")
+    for attempt = 1, 10 do
+        if getZone() ~= Config.ZoneId then break end
+
+        if not addonOk("ContentsFinderMenu") then
+            yield("/任务搜索器")
         end
+        if waitUntil(function() return addonOk("ContentsFinderMenu") end, 3.0, 0.2) then
+            yield("/callback ContentsFinderMenu true 0")
+            yield("/wait 0.5")
+            if addonOk("SelectYesno") then
+                yield("/callback SelectYesno true 0")
+            end
+        end
+
+        if waitUntil(function() return getZone() ~= Config.ZoneId end, 4.0, 0.4) then
+            break
+        end
+        log(string.format("[退本] 还没退出来，第 %d 次重试...", attempt))
     end
-    while getZone() == Config.ZoneId or isBusy() do
-        yield("/wait 0.5")
+
+    if getZone() == Config.ZoneId then
+        log("[退本] 重试10次都没退出来，先停机省得傻站着")
+        return false
     end
+
+    waitUntil(function() return not isBusy() end, 25.0, 0.5)
     yield("/wait 2.0")
+    return true
 end
 
 -- -------------------- 路线构建与执行 --------------------
@@ -622,12 +732,19 @@ local function add(kind, x, y, z, a, b, defaultSec)
 end
 
 local Step = {
-    Wait    = function(x, y, z, a, b) add("wait",     x, y, z, a, b, 1.0)  end,
-    WaitNpc = function(x, y, z, a, b) add("wait_npc", x, y, z, a, b, 15.0) end,
-    Boss    = function(x, y, z, a, b) add("boss",     x, y, z, a, b, 12.0) end,
+    Wait     = function(x, y, z, a, b) add("wait",      x, y, z, a, b, 1.0)  end,
+    Pull     = function(x, y, z, a, b) add("pull",      x, y, z, a, b, 2.0)  end,
+    WaitNpc  = function(x, y, z, a, b) add("wait_npc",  x, y, z, a, b, 15.0) end,
+    Reset    = function(x, y, z, a, b) add("reset",     x, y, z, a, b, 12.0) end,
+    ResetNpc = function(x, y, z, a, b) add("reset_npc", x, y, z, a, b, 15.0) end,
+    Fight    = function(x, y, z, a, b) add("fight",     x, y, z, a, b, 3.0)  end,
+    Boss     = function(x, y, z, a, b) add("boss",      x, y, z, a, b, 12.0) end,
+    Chest    = function(x, y, z, a, b) add("chest",     x, y, z, a, b, 1.0)  end,
+    Cutscene = function(x, y, z, a, b) add("cutscene",  x, y, z, a, b, 10.0) end,
 }
 
 local function runRoute()
+    waitUntil(function() return not isBusy() end, 10.0, 0.5)
     runLootedChests = {}
     for i, p in ipairs(plan) do
         if getZone() ~= Config.ZoneId or isDead() then return "abort" end
@@ -639,11 +756,28 @@ local function runRoute()
 
         if p.kind == "wait" then
             yield("/wait " .. tostring(p.sec))
+        elseif p.kind == "pull" then
+            waitPinned(p.x, p.y, p.z, p.sec)
         elseif p.kind == "wait_npc" then
             waitTrustNpcs(p.sec)
-        elseif p.kind == "boss" then
-            local status = fightBoss(p.sec, p.note)
+        elseif p.kind == "reset" then
+            waitClearAggro(p.sec, 1.0)
+        elseif p.kind == "reset_npc" then
+            if inCombat() then waitClearAggro(10.0, 0.5) end
+            waitTrustNpcs(p.sec)
+        elseif p.kind == "fight" then
+            local status = waitCombat(p.sec, false, p.note)
             if status ~= "ok" then return status end
+        elseif p.kind == "boss" then
+            local status = waitCombat(p.sec, true, p.note)
+            if status ~= "ok" then return status end
+        elseif p.kind == "chest" then
+            if Config.LootBossChest then
+                lootChests(25.0, 0.5, false)
+            end
+        elseif p.kind == "cutscene" then
+            yield("/wait 2.0")
+            waitUntil(function() return not isBusy() end, p.sec, 0.5)
         end
     end
     return "ok"
@@ -652,31 +786,44 @@ end
 -- -------------------- 主循环 --------------------
 Route(Step)
 
+if Config.ZoneId == 0 then
+    log("[脚本] 别忘了先在上面 Config 里填好副本的 ZoneId")
+    return
+end
+if #plan == 0 then
+    log("[脚本] Route 里还是空的，先填路线点位再跑")
+    return
+end
+
 local stopAll = false
 
 for run = 1, Config.MaxRuns do
     if stopAll then break end
     log(string.format("[脚本] ====== 第 %d / %d 轮 (%s) ======", run, Config.MaxRuns, Config.Name))
 
-    if getZone() ~= Config.ZoneId then
+    local readyInDuty = (getZone() == Config.ZoneId)
+    if not readyInDuty then
         if not autoRepair() then
-            log("[脚本] 修理没通过，已停机防翻车")
+            log("[脚本] 修理没搞定，先停手免得坏装进本")
             break
         end
-        queueDuty()
+        readyInDuty = queueDuty()
+        if not readyInDuty then
+            yield("/wait 2.0")
+        end
     end
 
-    if getZone() == Config.ZoneId then
+    if readyInDuty and getZone() == Config.ZoneId then
         local status = runRoute()
         if status == "stop" then
             stopAll = true
             break
         end
-    end
-
-    if stopAll then break end
-
-    if getZone() == Config.ZoneId then
-        leaveDuty()
+        if getZone() == Config.ZoneId then
+            if not leaveDuty() then
+                stopAll = true
+                break
+            end
+        end
     end
 end
